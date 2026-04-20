@@ -11,12 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging_mp
+logging_mp.basicConfig(level=logging_mp.INFO)
+logger_mp = logging_mp.getLogger(__name__)
 import os
 import argparse
 import glob
 import cv2
 import numpy as np
-import uvc
+# uvc will be imported when needed
 import yaml
 import time
 import threading
@@ -39,9 +42,6 @@ from pathlib import Path
 import queue
 import fractions
 from typing import Dict, Optional, Tuple, Any
-import logging_mp
-logging_mp.basic_config(level=logging_mp.INFO)
-logger_mp = logging_mp.get_logger(__name__)
 
 # ========================================================
 # cam_config_server.yaml path
@@ -341,11 +341,14 @@ class WebRTC_PublisherThread(threading.Thread):
         return web.Response(content_type="application/javascript", text=CLIENT_JS)
 
     async def _options(self, request):
-        return web.Response(headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type",
-        })
+        return web.Response(
+            status=200,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type",
+            }
+        )
 
     async def _offer(self, request: web.Request) -> web.Response:
         params = await request.json()
@@ -402,7 +405,11 @@ class WebRTC_PublisherThread(threading.Thread):
         return web.Response(
             content_type="application/json",
             text=json.dumps({"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}),
-            headers={"Access-Control-Allow-Origin": "*"}
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type",
+            }
         )
 
     async def _cleanup_pc(self, pc):
@@ -494,7 +501,7 @@ class WebRTC_PublisherManager:
     def _create_publisher(self, port: int, host: str, codec_pref: str):
         t = WebRTC_PublisherThread(port, host, codec_pref)
         t.start()
-        if not t.wait_for_start(timeout=5.0):
+        if not t.wait_for_start(timeout=10.0):  # Increase timeout to 10 seconds
              raise ConnectionError("Publisher failed to start (Timeout)")
         return t
 
@@ -552,6 +559,7 @@ class CameraFinder:
         self.verbose = verbose
         # uvc
         reload_uvc_driver()
+        import uvc
         self.uvc_devices = uvc.device_list()
         self.uid_map = {dev["uid"]: dev for dev in self.uvc_devices}
         # all video devices
@@ -560,7 +568,7 @@ class CameraFinder:
         if realsense_enable:
             self.rs_serial_numbers = self._list_realsense_serial_numbers()
             self.rs_video_paths = self._list_realsense_video_paths()
-            self.rs_rgb_video_paths = [p for p in self.rs_video_paths if self._is_like_rgb(p)]
+            self.rs_rgb_video_paths = [p for p in self.rs_video_paths if self._is_like_rgb(p)] if verbose else []
         else:
             self.rs_serial_numbers = []
             self.rs_video_paths = []
@@ -600,7 +608,18 @@ class CameraFinder:
         return [f"/dev/{x}" for x in sorted(os.listdir(base)) if x.startswith("video")]
 
     def _list_uvc_rgb_video_paths(self):
-        return [p for p in self.video_paths if self._is_like_rgb(p) and p not in self.rs_video_paths]
+        # Identify UVC capture devices via sysfs+uvc device list without opening them.
+        # Opening devices with VideoCapture leaves V4L2 buffers occupied, causing
+        # "Device or resource busy" errors when cameras are later initialized.
+        result = []
+        for p in self.video_paths:
+            if p in self.rs_video_paths:
+                continue
+            ppath = self._get_ppath_from_vpath(p)
+            uid = self._get_uid_from_ppath(ppath)
+            if uid is not None and uid in self.uid_map:
+                result.append(p)
+        return result
 
     def _list_realsense_video_paths(self):
         def _read_text(path):
@@ -802,6 +821,7 @@ class CameraFinder:
                 for k, v in dev_info.items():
                     logger_mp.info("    %s: %s", k, v)
                 try:
+                    import uvc
                     cap = uvc.Capture(uid)
                     for fmt in cap.available_modes:
                         logger_mp.info("    format: %dx%d@%d %s", fmt.height, fmt.width, fmt.fps, fmt.format_name)
@@ -992,6 +1012,7 @@ class UVCCamera(BaseCamera):
     def __init__(self, cam_topic, uid, img_shape, fps, 
                  enable_zmq=True, zmq_port=55555, enable_webrtc=False, webrtc_port=66666, webrtc_codec=None):
         super().__init__(cam_topic, img_shape, fps, enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
+        import uvc
         self.uid = uid
         self.cap = None
         try:
@@ -1051,17 +1072,67 @@ class UVCCamera(BaseCamera):
         # self.cap = None
         logger_mp.info(f"[UVCCamera] Released {self._cam_topic}")
 
+class FfmpegCapture:
+    """Fallback capture using ffmpeg subprocess when OpenCV V4L2 is unavailable."""
+    def __init__(self, video_path, width, height, fps):
+        import subprocess
+        self._frame_size = width * height * 3
+        self._h = height
+        self._w = width
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-f", "v4l2", "-input_format", "mjpeg",
+            "-video_size", f"{width}x{height}",
+            "-framerate", str(fps),
+            "-i", video_path,
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def isOpened(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def read(self):
+        if not self.isOpened():
+            err = self._proc.stderr.read().decode(errors="replace") if self._proc else ""
+            if err:
+                logger_mp.error(f"[FfmpegCapture] ffmpeg error: {err.strip()}")
+            return False, None
+        raw = self._proc.stdout.read(self._frame_size)
+        if len(raw) != self._frame_size:
+            err = self._proc.stderr.read().decode(errors="replace")
+            if err:
+                logger_mp.error(f"[FfmpegCapture] ffmpeg error: {err.strip()}")
+            return False, None
+        return True, np.frombuffer(raw, dtype=np.uint8).reshape((self._h, self._w, 3))
+
+    def release(self):
+        if self._proc is not None:
+            self._proc.terminate()
+            self._proc = None
+
+
 class OpenCVCamera(BaseCamera):
-    def __init__(self, cam_topic, video_path, img_shape, fps, 
+    def __init__(self, cam_topic, video_path, img_shape, fps,
                  enable_zmq=True, zmq_port=55555, enable_webrtc=False, webrtc_port=66666, webrtc_codec=None):
         super().__init__(cam_topic, img_shape, fps, enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
         self._video_path = video_path
 
-        self.cap = cv2.VideoCapture(self._video_path, cv2.CAP_V4L2)
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._img_shape[0])
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self._img_shape[1])
-        self.cap.set(cv2.CAP_PROP_FPS, self._fps)
+        # Try ffmpeg first: it negotiates MJPEG before opening the device, which
+        # keeps USB isochronous bandwidth low and allows multiple cameras on a shared hub.
+        # Fall back to OpenCV VideoCapture only if ffmpeg is unavailable.
+        ffmpeg_cap = FfmpegCapture(self._video_path, self._img_shape[1], self._img_shape[0], self._fps)
+        if ffmpeg_cap.isOpened():
+            self.cap = ffmpeg_cap
+        else:
+            ffmpeg_cap.release()
+            logger_mp.warning(f"[OpenCVCamera] ffmpeg unavailable for {cam_topic}, falling back to OpenCV")
+            cap = cv2.VideoCapture(self._video_path)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._img_shape[0])
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self._img_shape[1])
+            cap.set(cv2.CAP_PROP_FPS, self._fps)
+            self.cap = cap
 
         # Test if the camera can read frames
         if not self._can_read_frame():
@@ -1104,16 +1175,100 @@ class OpenCVCamera(BaseCamera):
         self.cap = None
         logger_mp.info(f"[OpenCVCamera] Released {self._cam_topic}")
 
+class IsaacSimCamera(BaseCamera):
+    def __init__(self, cam_topic, img_shape, fps,
+                 enable_zmq=True, zmq_port=55555, enable_webrtc=False, webrtc_port=66666, webrtc_codec=None,
+                 image_source="head", binocular=False):
+        """
+        IsaacSim camera that reads from shared memory.
+
+        Args:
+            cam_topic: camera topic name
+            img_shape: image shape [height, width]
+            fps: frames per second
+            enable_zmq: enable ZMQ publishing
+            zmq_port: ZMQ port
+            enable_webrtc: enable WebRTC publishing
+            webrtc_port: WebRTC port
+            webrtc_codec: WebRTC codec preference
+            image_source: which image to read from shared memory ("head", "left", "right")
+            binocular: if True and image_source=="head", concatenate left+right for binocular vision
+        """
+        super().__init__(cam_topic, img_shape, fps, enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
+        from tools.shared_memory_utils import MultiImageReader # https://github.com/unitreerobotics/unitree_sim_isaaclab/tree/main/tools
+        self.multi_image_reader = MultiImageReader()
+        self._image_source = image_source  # "head", "left", or "right"
+        self._binocular = binocular
+        # For IsaacSim cameras, set ready immediately since the camera object is initialized
+        # and will wait for shared memory data in _update_frame
+        self._ready.set()
+        logger_mp.info(str(self))
+
+    def __str__(self):
+        mode = "binocular" if self._binocular else "monocular"
+        return (
+            f"[IsaacSimCamera: {self._cam_topic}] initialized with "
+            f"{self._img_shape[0]}x{self._img_shape[1]} @ {self._fps} FPS, source='{self._image_source}', mode='{mode}'.\n"
+            f"ZMQ: {'enabled, zmq port=' + str(self._zmq_port) if self._enable_zmq else 'disabled'}; "
+            f"WebRTC: {'enabled, webrtc port=' + str(self._webrtc_port) if self._enable_webrtc else 'disabled'}"
+        )
+
+    def _update_frame(self):
+        # Get the image data based on source and binocular settings
+        frame_data = None
+        if self._binocular:
+            # For binocular cameras: concatenate left + right images
+            left_img = self.multi_image_reader.read_single_image('left')
+            right_img = self.multi_image_reader.read_single_image('right')
+            logger_mp.debug(f"[IsaacSimCamera] {self._cam_topic} - left: {left_img is not None}, right: {right_img is not None}")
+
+            if left_img is not None and right_img is not None:
+                frame_data = cv2.hconcat([left_img, right_img])
+                logger_mp.debug(f"[IsaacSimCamera] {self._cam_topic} - concatenated binocular frame: {frame_data.shape}")
+        else:
+            # For monocular cameras: use the specified source directly
+            frame_data = self.multi_image_reader.read_single_image(self._image_source)
+            if frame_data is None:
+                logger_mp.debug(f"[IsaacSimCamera] {self._cam_topic} - no data for source '{self._image_source}'")
+
+        # Publish the frame data only if we have valid data
+        if frame_data is not None:
+            # For ZMQ: encode to JPEG bytes
+            if self._enable_zmq:
+                ok, buf = cv2.imencode(".jpg", frame_data)
+                if ok:
+                    self._zmq_buffer.write(buf.tobytes())
+                else:
+                    logger_mp.warning(f"[IsaacSimCamera] Failed to encode to JPEG for {self._cam_topic}")
+
+            # For WebRTC: use BGR frames directly
+            if self._enable_webrtc:
+                self._webrtc_buffer.write(frame_data)
+            else:
+                logger_mp.warning(f"[IsaacSimCamera] Failed to encode to WebRTC for {self._cam_topic}")
+            if not self._ready.is_set():
+                self._ready.set()
+        else:
+            logger_mp.debug(f"[IsaacSimCamera] No data available for {self._cam_topic}, frame_data is None")
+        # If no data is available, just return silently and wait for next frame
+
+    def release(self):
+        if hasattr(self, 'multi_image_reader') and self.multi_image_reader is not None:
+            self.multi_image_reader.close()
+        self.multi_image_reader = None
+        logger_mp.info(f"[IsaacSimCamera] Released {self._cam_topic}")
 # ========================================================
 # image server
 # ========================================================
 class ImageServer:
-    def __init__(self, cam_config, realsense_enable=False, camera_finder_verbose=False):
+    def __init__(self, cam_config, realsense_enable=False, camera_finder_verbose=False, isaacsim_enable=False):
         self._cam_config = cam_config
         self._realsense_enable = realsense_enable
+        self._isaacsim_enable = isaacsim_enable
         self._stop_event = threading.Event()
         self._cameras: dict[str, BaseCamera] = {}
-        self._cam_finder = CameraFinder(realsense_enable, camera_finder_verbose)
+        if not self._isaacsim_enable:
+            self._cam_finder = CameraFinder(realsense_enable, camera_finder_verbose)
         self._responser = ZMQ_Responser(self._cam_config)
         self._zmq_publisher_manager = ZMQ_PublisherManager.get_instance()
         self._webrtc_publisher_manager = WebRTC_PublisherManager.get_instance()
@@ -1131,10 +1286,12 @@ class ImageServer:
                 webrtc_port = cam_cfg.get("webrtc_port", None)
                 webrtc_codec = cam_cfg.get("webrtc_codec", None)
                 cam_type = cam_cfg.get("type", "uvc").lower()
+                if self._isaacsim_enable and cam_type!="isaacsim":
+                    cam_type = "isaacsim"
                 img_shape = cam_cfg.get("image_shape", None)
                 fps = cam_cfg.get("fps", 30)
                 video_id = cam_cfg.get("video_id", "0")
-                video_path = f"/dev/video{video_id}" if video_id else None
+                video_path = f"/dev/video{video_id}" if video_id is not None else None
                 physical_path = str(cam_cfg.get("physical_path")) if cam_cfg.get("physical_path") else None
                 serial_number = str(cam_cfg.get("serial_number")) if cam_cfg.get("serial_number") else None
 
@@ -1144,6 +1301,7 @@ class ImageServer:
                         if vpath is None:
                             self._cameras[cam_topic] = None
                             logger_mp.error(f"[Image Server] Cannot find OpenCVCamera for {cam_topic} with physical path {physical_path}")
+                            continue
                         else:
                             self._cameras[cam_topic] = OpenCVCamera(cam_topic, vpath, img_shape, fps, 
                                                                     enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
@@ -1198,24 +1356,40 @@ class ImageServer:
                             self._cameras[cam_topic] = None
                             logger_mp.error(f"[Image Server] Cannot find UVCCamera for {cam_topic} with serial number {serial_number}")
                         else:
-                            self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps, 
+                            self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps,
                                                                  enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
                         # once you specify either `physical_path` or `serial_number`, the system will no longer fall back to searching by `video_id`.
                         # ——— even if no camera matches the given path/serial.
                         continue
 
-                    if video_id is not None:
-                        if not self._cam_finder.is_vpath_exist(video_path):
-                            self._cameras[cam_topic] = None
-                            logger_mp.error(f"[Image Server] Cannot find UVCCamera for {cam_topic} with video_id {video_id}")
+                    uid = self._cam_finder.get_uid_by_vpath(video_path)
+                    if uid is None:
+                        self._cameras[cam_topic] = None
+                        logger_mp.error(f"[Image Server] Cannot find UVCCamera for {cam_topic} with video_id {video_id}")
+                    else:
+                        self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps,
+                                                             enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
+
+                elif cam_type == "isaacsim":
+                    # Check if binocular mode is enabled
+                    binocular = cam_cfg.get("binocular", False)
+
+                    # For IsaacSim cameras, determine image source based on camera topic and binocular setting
+                    if binocular:
+                        # Binocular cameras (like head) need to read left+right and concatenate
+                        image_source = "head"  # Special marker for binocular
+                    else:
+                        # Monocular cameras read their specific source
+                        if "left" in cam_topic.lower():
+                            image_source = "left"
+                        elif "right" in cam_topic.lower():
+                            image_source = "right"
                         else:
-                            uid = self._cam_finder.get_uid_by_vpath(video_path)
-                            if uid is None:
-                                self._cameras[cam_topic] = None
-                                logger_mp.error(f"[Image Server] Cannot find UVCCamera for {cam_topic} with uid from video_id {video_id}")
-                            else:
-                                self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps, 
-                                                                     enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
+                            image_source = "head"  # fallback
+
+                    self._cameras[cam_topic] = IsaacSimCamera(cam_topic, img_shape, fps,
+                                                                enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec,
+                                                                image_source=image_source, binocular=binocular)
                 else:
                     logger_mp.error(f"[Image Server] Unknown camera type {cam_type} for {cam_topic}, skipping...")
                     continue
@@ -1333,11 +1507,18 @@ class ImageServer:
             t = threading.Thread(target=self._update_frames, args=(camera_topic, camera), daemon=True)
             t.start()
             self._publisher_threads.append(t)
-        
+        if self._isaacsim_enable:
+            time.sleep(2.0)  # wait a bit for IsaacSim shared memory to be ready
+
         for camera_topic, camera in self._cameras.items():
-            ready = camera.wait_until_ready(timeout=5.0)
+            # Use longer timeout for IsaacSim cameras since they need to wait for shared memory data
+            if self._isaacsim_enable:
+                timeout = 15.0
+            else:
+                timeout = 5.0
+            ready = camera.wait_until_ready(timeout=timeout)
             if not ready:
-                logger_mp.error(f"[Image Server] {camera_topic} ready timeout.")
+                logger_mp.error(f"[Image Server] {camera_topic} ready timeout after {timeout}s.")
                 self._stop_event.set()
                 self._clean_up()
             logger_mp.info(f"[Image Server] {camera_topic} is ready.")
@@ -1367,6 +1548,33 @@ def signal_handler(server, signum, frame):
     logger_mp.info(f"[Image Server] Received signal {signum}, initiating graceful shutdown...")
     server.stop()
 
+def set_performance_mode(cores=[0, 1, 2]):
+    import psutil
+    try:
+        p = psutil.Process(os.getpid())
+        
+        # Set CPU affinity for the process and all its threads
+        p.cpu_affinity(cores)
+        logger_mp.info(f"[Performance] CPU Affinity locked to: {cores}")
+
+    except psutil.AccessDenied:
+        logger_mp.warning("[Performance] Access Denied: Run as sudo for full optimization")
+    except Exception as e:
+        logger_mp.error(f"[Performance] Error: {e}")
+
+def run_isaacsim_server():
+    # Load config file, start image server
+    try:
+        with open(CONFIG_PATH, "r") as f:
+            cam_config = yaml.safe_load(f)
+    except Exception as e:
+        logger_mp.error(f"Failed to load configuration file at {CONFIG_PATH}: {e}")
+        exit(1)
+    # start image server
+    server = ImageServer(cam_config, realsense_enable=False, camera_finder_verbose=False, isaacsim_enable=True)
+    server.start()
+    return server
+
 def main():
     logger_mp.info(
         "\n====================== Image Server Startup Guide ======================\n"
@@ -1392,7 +1600,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cf', action = 'store_true', help = 'Enable camera found mode, print all connected cameras info')
     parser.add_argument('--rs', action = 'store_true', help = 'Enable RealSense camera mode. Otherwise only find UVC/OpenCV cameras.')
+    parser.add_argument('--no-affinity', action='store_false', dest='affinity', help='Disable CPU affinity setting for performance optimization.')
     args = parser.parse_args()
+
+    if args.affinity:
+        set_performance_mode(cores=[0, 1, 2])
 
     # if enable camera finder mode, just print cameras info and exit
     if args.cf:
