@@ -694,16 +694,12 @@ class ImageClient:
         if self._cam_config is None:
             raise RuntimeError("Failed to get camera configuration.")
         
-        if self._cam_config['head_camera']['enable_zmq']:
-            self._subscriber_manager.subscribe(self._host, self._cam_config['head_camera']['zmq_port'], request_bgr=self._request_bgr)
+        for cam_topic, cam_cfg in self._cam_config.items():
+            if cam_cfg.get('enable_zmq'):
+                self._subscriber_manager.subscribe(self._host, cam_cfg['zmq_port'], request_bgr=self._request_bgr)
 
-        if self._cam_config['left_wrist_camera']['enable_zmq']:
-            self._subscriber_manager.subscribe(self._host, self._cam_config['left_wrist_camera']['zmq_port'], request_bgr=self._request_bgr)
-
-        if self._cam_config['right_wrist_camera']['enable_zmq']:
-            self._subscriber_manager.subscribe(self._host, self._cam_config['right_wrist_camera']['zmq_port'], request_bgr=self._request_bgr)
-
-        if not self._cam_config['head_camera']['enable_zmq'] and not self._cam_config['head_camera']['enable_webrtc']:
+        head_cfg = self._cam_config.get('head_camera', {})
+        if not head_cfg.get('enable_zmq') and not head_cfg.get('enable_webrtc'):
             logger_mp.warning("[Image Client] NOTICE! Head camera is not enabled on both ZMQ and WebRTC.")
 
     # --------------------------------------------------------
@@ -716,10 +712,16 @@ class ImageClient:
         return self._subscriber_manager.subscribe(self._host, self._cam_config['head_camera']['zmq_port'], request_bgr=self._request_bgr)
     
     def get_left_wrist_frame(self):
-        return self._subscriber_manager.subscribe(self._host, self._cam_config['left_wrist_camera']['zmq_port'], request_bgr=self._request_bgr)
-    
+        cfg = self._cam_config.get('left_wrist_camera')
+        if cfg is None or not cfg.get('enable_zmq'):
+            return TeleImage(fps=0.0, jpg=None)
+        return self._subscriber_manager.subscribe(self._host, cfg['zmq_port'], request_bgr=self._request_bgr)
+
     def get_right_wrist_frame(self):
-        return self._subscriber_manager.subscribe(self._host, self._cam_config['right_wrist_camera']['zmq_port'], request_bgr=self._request_bgr)
+        cfg = self._cam_config.get('right_wrist_camera')
+        if cfg is None or not cfg.get('enable_zmq'):
+            return TeleImage(fps=0.0, jpg=None)
+        return self._subscriber_manager.subscribe(self._host, cfg['zmq_port'], request_bgr=self._request_bgr)
         
     def close(self):
         self._subscriber_manager.close()
@@ -746,14 +748,14 @@ def main():
                 logger_mp.debug(f"Head Camera Binocular: {cam_config['head_camera']['binocular']}")
                 cv2.imshow("Head Camera", head_img.bgr)
 
-        if cam_config['left_wrist_camera']['enable_zmq']:
+        if cam_config.get('left_wrist_camera', {}).get('enable_zmq'):
             left_wrist_img = client.get_left_wrist_frame()
             if left_wrist_img.bgr is not None:
                 logger_mp.info(f"Left Wrist Camera FPS: {left_wrist_img.fps:.2f}")
                 logger_mp.debug(f"Left Wrist Camera Shape: {cam_config['left_wrist_camera']['image_shape']}")
                 cv2.imshow("Left Wrist Camera", left_wrist_img.bgr)
 
-        if cam_config['right_wrist_camera']['enable_zmq']:
+        if cam_config.get('right_wrist_camera', {}).get('enable_zmq'):
             right_wrist_img = client.get_right_wrist_frame()
             if right_wrist_img.bgr is not None:
                 logger_mp.info(f"Right Wrist Camera FPS: {right_wrist_img.fps:.2f}")

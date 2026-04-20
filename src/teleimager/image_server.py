@@ -568,7 +568,7 @@ class CameraFinder:
         if realsense_enable:
             self.rs_serial_numbers = self._list_realsense_serial_numbers()
             self.rs_video_paths = self._list_realsense_video_paths()
-            self.rs_rgb_video_paths = [p for p in self.rs_video_paths if self._is_like_rgb(p)]
+            self.rs_rgb_video_paths = [p for p in self.rs_video_paths if self._is_like_rgb(p)] if verbose else []
         else:
             self.rs_serial_numbers = []
             self.rs_video_paths = []
@@ -608,7 +608,18 @@ class CameraFinder:
         return [f"/dev/{x}" for x in sorted(os.listdir(base)) if x.startswith("video")]
 
     def _list_uvc_rgb_video_paths(self):
-        return [p for p in self.video_paths if self._is_like_rgb(p) and p not in self.rs_video_paths]
+        # Identify UVC capture devices via sysfs+uvc device list without opening them.
+        # Opening devices with VideoCapture leaves V4L2 buffers occupied, causing
+        # "Device or resource busy" errors when cameras are later initialized.
+        result = []
+        for p in self.video_paths:
+            if p in self.rs_video_paths:
+                continue
+            ppath = self._get_ppath_from_vpath(p)
+            uid = self._get_uid_from_ppath(ppath)
+            if uid is not None and uid in self.uid_map:
+                result.append(p)
+        return result
 
     def _list_realsense_video_paths(self):
         def _read_text(path):
@@ -1061,17 +1072,67 @@ class UVCCamera(BaseCamera):
         # self.cap = None
         logger_mp.info(f"[UVCCamera] Released {self._cam_topic}")
 
+class FfmpegCapture:
+    """Fallback capture using ffmpeg subprocess when OpenCV V4L2 is unavailable."""
+    def __init__(self, video_path, width, height, fps):
+        import subprocess
+        self._frame_size = width * height * 3
+        self._h = height
+        self._w = width
+        cmd = [
+            "ffmpeg", "-loglevel", "error",
+            "-f", "v4l2", "-input_format", "mjpeg",
+            "-video_size", f"{width}x{height}",
+            "-framerate", str(fps),
+            "-i", video_path,
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def isOpened(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def read(self):
+        if not self.isOpened():
+            err = self._proc.stderr.read().decode(errors="replace") if self._proc else ""
+            if err:
+                logger_mp.error(f"[FfmpegCapture] ffmpeg error: {err.strip()}")
+            return False, None
+        raw = self._proc.stdout.read(self._frame_size)
+        if len(raw) != self._frame_size:
+            err = self._proc.stderr.read().decode(errors="replace")
+            if err:
+                logger_mp.error(f"[FfmpegCapture] ffmpeg error: {err.strip()}")
+            return False, None
+        return True, np.frombuffer(raw, dtype=np.uint8).reshape((self._h, self._w, 3))
+
+    def release(self):
+        if self._proc is not None:
+            self._proc.terminate()
+            self._proc = None
+
+
 class OpenCVCamera(BaseCamera):
-    def __init__(self, cam_topic, video_path, img_shape, fps, 
+    def __init__(self, cam_topic, video_path, img_shape, fps,
                  enable_zmq=True, zmq_port=55555, enable_webrtc=False, webrtc_port=66666, webrtc_codec=None):
         super().__init__(cam_topic, img_shape, fps, enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
         self._video_path = video_path
 
-        self.cap = cv2.VideoCapture(self._video_path, cv2.CAP_V4L2)
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._img_shape[0])
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self._img_shape[1])
-        self.cap.set(cv2.CAP_PROP_FPS, self._fps)
+        # Try ffmpeg first: it negotiates MJPEG before opening the device, which
+        # keeps USB isochronous bandwidth low and allows multiple cameras on a shared hub.
+        # Fall back to OpenCV VideoCapture only if ffmpeg is unavailable.
+        ffmpeg_cap = FfmpegCapture(self._video_path, self._img_shape[1], self._img_shape[0], self._fps)
+        if ffmpeg_cap.isOpened():
+            self.cap = ffmpeg_cap
+        else:
+            ffmpeg_cap.release()
+            logger_mp.warning(f"[OpenCVCamera] ffmpeg unavailable for {cam_topic}, falling back to OpenCV")
+            cap = cv2.VideoCapture(self._video_path)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._img_shape[0])
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self._img_shape[1])
+            cap.set(cv2.CAP_PROP_FPS, self._fps)
+            self.cap = cap
 
         # Test if the camera can read frames
         if not self._can_read_frame():
@@ -1230,7 +1291,7 @@ class ImageServer:
                 img_shape = cam_cfg.get("image_shape", None)
                 fps = cam_cfg.get("fps", 30)
                 video_id = cam_cfg.get("video_id", "0")
-                video_path = f"/dev/video{video_id}" if video_id else None
+                video_path = f"/dev/video{video_id}" if video_id is not None else None
                 physical_path = str(cam_cfg.get("physical_path")) if cam_cfg.get("physical_path") else None
                 serial_number = str(cam_cfg.get("serial_number")) if cam_cfg.get("serial_number") else None
 
@@ -1240,6 +1301,7 @@ class ImageServer:
                         if vpath is None:
                             self._cameras[cam_topic] = None
                             logger_mp.error(f"[Image Server] Cannot find OpenCVCamera for {cam_topic} with physical path {physical_path}")
+                            continue
                         else:
                             self._cameras[cam_topic] = OpenCVCamera(cam_topic, vpath, img_shape, fps, 
                                                                     enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
@@ -1294,11 +1356,20 @@ class ImageServer:
                             self._cameras[cam_topic] = None
                             logger_mp.error(f"[Image Server] Cannot find UVCCamera for {cam_topic} with serial number {serial_number}")
                         else:
-                            self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps, 
+                            self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps,
                                                                  enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
                         # once you specify either `physical_path` or `serial_number`, the system will no longer fall back to searching by `video_id`.
                         # ——— even if no camera matches the given path/serial.
                         continue
+
+                    uid = self._cam_finder.get_uid_by_vpath(video_path)
+                    if uid is None:
+                        self._cameras[cam_topic] = None
+                        logger_mp.error(f"[Image Server] Cannot find UVCCamera for {cam_topic} with video_id {video_id}")
+                    else:
+                        self._cameras[cam_topic] = UVCCamera(cam_topic, uid, img_shape, fps,
+                                                             enable_zmq, zmq_port, enable_webrtc, webrtc_port, webrtc_codec)
+
                 elif cam_type == "isaacsim":
                     # Check if binocular mode is enabled
                     binocular = cam_cfg.get("binocular", False)
